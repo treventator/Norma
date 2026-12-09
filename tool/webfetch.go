@@ -54,6 +54,30 @@ type WebFetchConfig struct {
 	// without Proxy or CACert: with DialContext set (and no InsecureTLS) it uses
 	// the http.DefaultTransport clone, keep-alive disabled.
 	DisableDirectRetry bool
+	// Headers, when set, are sent with every request of both clients, replacing
+	// the tool's defaults: a "User-Agent" entry replaces the built-in one. Each
+	// redirect hop carries them too (net/http copies them).
+	Headers http.Header
+	// WrapTransport, when set, wraps the transport of both the primary client
+	// and the direct (no-proxy) retry client, after Proxy, CACert, InsecureTLS
+	// and DialContext have been applied to it. It lets the caller take over
+	// how a connection is made or a request is sent (a TLS stack of its own,
+	// request accounting) while the tool keeps its redirect and retry logic.
+	WrapTransport func(http.RoundTripper) http.RoundTripper
+}
+
+// defaultFetchUserAgent is sent when Headers names no User-Agent.
+const defaultFetchUserAgent = "norma/0.4"
+
+// applyFetchHeaders sets the request headers of a fetch.
+func applyFetchHeaders(req *http.Request, cfg WebFetchConfig) {
+	req.Header.Set("User-Agent", defaultFetchUserAgent)
+	for k, vals := range cfg.Headers {
+		req.Header.Del(k)
+		for _, v := range vals {
+			req.Header.Add(k, v)
+		}
+	}
 }
 
 // NewWebFetch builds the WebFetch tool: fetches a URL over HTTP(S) and returns
@@ -90,8 +114,21 @@ func NewWebFetch(cfg WebFetchConfig) CoreTool {
 
 const maxFetchBytes = 2 << 20 // 2 MiB
 
-// newFetchClient returns an HTTP client honoring the proxy / TLS config.
+// newFetchClient returns an HTTP client honoring the proxy / TLS config, with
+// its transport wrapped by cfg.WrapTransport when that is set.
 func newFetchClient(cfg WebFetchConfig) *http.Client {
+	c := newBaseFetchClient(cfg)
+	if cfg.WrapTransport != nil {
+		base := c.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		c.Transport = cfg.WrapTransport(base)
+	}
+	return c
+}
+
+func newBaseFetchClient(cfg WebFetchConfig) *http.Client {
 	if cfg.Proxy == "" && !cfg.InsecureTLS && cfg.CACert == "" {
 		if cfg.DialContext == nil {
 			return &http.Client{CheckRedirect: cfg.CheckRedirect}
@@ -144,7 +181,7 @@ func newDirectClient(cfg WebFetchConfig) *http.Client {
 	if cfg.Proxy == "" || cfg.DisableDirectRetry {
 		return nil
 	}
-	return newFetchClient(WebFetchConfig{InsecureTLS: cfg.InsecureTLS, CheckRedirect: cfg.CheckRedirect, DialContext: cfg.DialContext})
+	return newFetchClient(WebFetchConfig{InsecureTLS: cfg.InsecureTLS, CheckRedirect: cfg.CheckRedirect, DialContext: cfg.DialContext, WrapTransport: cfg.WrapTransport})
 }
 
 // proxyLikelyErr reports whether a fetch error is the kind a recording/MITM proxy
@@ -233,14 +270,14 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 		if err != nil {
 			return Errorf("Error: " + err.Error()), nil
 		}
-		req.Header.Set("user-agent", "norma/0.4")
+		applyFetchHeaders(req, cfg)
 		resp, err := client.Do(req)
 		// One direct retry when the proxied attempt failed for a proxy-caused reason.
 		// A non-proxy error (bad host, caller timeout/cancel) is returned as-is — a
 		// direct retry wouldn't fix it. The direct response is NOT captured by the proxy.
 		if err != nil && direct != nil && proxyLikelyErr(err) {
 			if r2, e2 := http.NewRequestWithContext(cctx, http.MethodGet, in.URL, nil); e2 == nil {
-				r2.Header.Set("user-agent", "norma/0.4")
+				applyFetchHeaders(r2, cfg)
 				if resp2, err2 := direct.Do(r2); err2 == nil {
 					resp, err = resp2, nil
 				} else {
